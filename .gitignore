@@ -3,8 +3,6 @@ node_modules/
 npm-debug.log
 
 # Environment Variables (KEEP PASSWORDS SECRET)
-.env
-.env.local
 
 # Python
 .venv/
@@ -15,3 +13,4 @@ __pycache__/
 
 # Uploads (Optional: prevents uploading user images)
 backend/uploads/
+config.bat
