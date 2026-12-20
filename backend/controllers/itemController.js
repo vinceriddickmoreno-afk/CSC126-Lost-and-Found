@@ -1,14 +1,15 @@
 const Item = require('../models/Item');
-const { exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+
+const PYTHON_CV_URL = 'http://localhost:5001/predict';
 
 exports.getAllItems = async (req, res, next) => {
   try {
     const items = await Item.findAll();
     res.json({ items });
-  } catch (err) { 
-    next(err); 
+  } catch (err) {
+    next(err);
   }
 };
 
@@ -16,55 +17,72 @@ exports.createItem = async (req, res, next) => {
   try {
     let { title, description, location, category, status } = req.body;
     let image_url = null;
+    let predictions = [];
 
     if (req.file) {
-      const rawImagePath = req.file.path; 
-      const processedFilename = `processed-${req.file.filename}`;
-      const processedImagePath = path.join(__dirname, '..', 'uploads', processedFilename);
-      
-      const pythonScript = path.join(__dirname, '..', 'python_cv', 'image_processor.py');
-      const pythonExecutable = path.join(__dirname, '..', '..', '.venv', 'Scripts', 'python.exe');
+      const rawImagePath = req.file.path;
+      let cvDescription = null;
 
-      console.log("🤖 Running Python CV Analysis...");
+      console.log('🤖 Calling Python CV Microservice at', PYTHON_CV_URL);
 
-      // We capture the output from Python here
-      const cvDescription = await new Promise((resolve) => {
-        exec(`"${pythonExecutable}" "${pythonScript}" "${rawImagePath}" "${processedImagePath}"`, (error, stdout, stderr) => {
-          if (error) {
-            console.error(`Python Error: ${error.message}`);
-            resolve(null); 
-          } else {
-            // Remove any trailing newlines from the python output
-            resolve(stdout.trim()); 
-          }
+      try {
+        const fileBuffer = fs.readFileSync(rawImagePath);
+        const formData = new FormData();
+        const blob = new Blob([fileBuffer], { type: req.file.mimetype || 'image/jpeg' });
+        formData.append('image', blob, req.file.originalname || req.file.filename);
+
+        const response = await fetch(PYTHON_CV_URL, {
+          method: 'POST',
+          body: formData
         });
-      });
 
-      if (fs.existsSync(processedImagePath)) {
-        image_url = `/uploads/${processedFilename}`;
-        fs.unlinkSync(rawImagePath); 
-      } else {
-        image_url = `/uploads/${req.file.filename}`; 
+        const data = await response.json();
+
+        if (response.ok && data.success) {
+          predictions = data.predictions || [];
+          cvDescription = data.description || null;
+
+          if (data.image) {
+            const base64Data = data.image.replace(/^data:image\/\w+;base64,/, '');
+            const processedFilename = `processed-${path.parse(req.file.filename).name}.jpg`;
+            const processedImagePath = path.join(__dirname, '..', 'uploads', processedFilename);
+            fs.writeFileSync(processedImagePath, Buffer.from(base64Data, 'base64'));
+            image_url = `/uploads/${processedFilename}`;
+            if (fs.existsSync(rawImagePath)) {
+              fs.unlinkSync(rawImagePath);
+            }
+          } else {
+            image_url = `/uploads/${req.file.filename}`;
+          }
+        } else {
+          console.error('Python CV Error:', data.error || `HTTP ${response.status}`);
+          image_url = `/uploads/${req.file.filename}`;
+        }
+      } catch (cvErr) {
+        console.error('Python CV Microservice Error:', cvErr.message);
+        image_url = `/uploads/${req.file.filename}`;
       }
 
-      // IF the user didn't type a description, use the AI's description!
       if (!description || description.trim() === '') {
-        description = cvDescription 
-          ? `System Detected: ${cvDescription}` 
-          : "An item was uploaded.";
-      } else {
-        // If they typed one, append the AI's description
-        description = `${description} (System Detected: ${cvDescription})`;
+        description = cvDescription || 'An item was uploaded.';
+      } else if (cvDescription) {
+        description = `${description} (${cvDescription})`;
       }
     }
-    
-    const item = await Item.create({ 
-      user_id: req.user.id, title, description, location, category, status, image_url 
+
+    const item = await Item.create({
+      user_id: req.user.id,
+      title,
+      description,
+      location,
+      category,
+      status,
+      image_url
     });
-    
-    res.status(201).json({ message: 'Item created and image analyzed', item });
-  } catch (err) { 
-    next(err); 
+
+    res.status(201).json({ message: 'Item created and image analyzed', item, predictions });
+  } catch (err) {
+    next(err);
   }
 };
 
@@ -73,18 +91,18 @@ exports.deleteItem = async (req, res, next) => {
     const itemId = req.params.id;
     const userId = req.user.id;
     const db = require('../config/db');
-    
+
     const [items] = await db.getPool().query('SELECT * FROM items WHERE id = ?', [itemId]);
     const item = items[0];
-    
+
     if (!item) return res.status(404).json({ error: 'Item not found' });
     if (item.user_id !== userId && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'You can only delete your own items' });
     }
-    
+
     await db.getPool().query('DELETE FROM items WHERE id = ?', [itemId]);
     res.json({ message: 'Item deleted' });
-  } catch (err) { 
-    next(err); 
+  } catch (err) {
+    next(err);
   }
 };

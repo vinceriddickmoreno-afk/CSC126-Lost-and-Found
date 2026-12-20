@@ -1,90 +1,100 @@
-import sys
+import base64
+import os
 import cv2
 import numpy as np
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+from ultralytics import YOLO
 
-def analyze_image(input_path, output_path):
-    img = cv2.imread(input_path)
-    if img is None:
-        print("An unknown object")
-        return
+app = Flask(__name__)
+CORS(app)
 
-    output_img = img.copy()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(BASE_DIR, "best.pt")
 
-    
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    
-    edges = cv2.Canny(blurred, 30, 150)
-    kernel = np.ones((9,9), np.uint8)
-    dilated = cv2.dilate(edges, kernel, iterations=2)
-    
-    contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+if os.path.exists(MODEL_PATH):
+    model = YOLO(MODEL_PATH)
+else:
+    print(f"Warning: {MODEL_PATH} not found. Falling back to yolov8n.pt")
+    model = YOLO("yolov8n.pt")
 
-    if not contours:
-        print("An unknown object")
-        return
 
-    
-    largest_contour = max(contours, key=cv2.contourArea)
-    x, y, w, h = cv2.boundingRect(largest_contour)
-    
-    
-    cv2.rectangle(output_img, (x, y), (x+w, y+h), (0, 255, 0), 3)
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({
+        "status": "ok",
+        "model_path": MODEL_PATH,
+        "using_custom_weights": os.path.exists(MODEL_PATH),
+    })
 
-    aspect_ratio = float(w) / h
-    
-    rect_area = w * h
-    contour_area = cv2.contourArea(largest_contour)
-    solidity = float(contour_area) / rect_area if rect_area > 0 else 0
-    
-    approx = cv2.approxPolyDP(largest_contour, 0.03 * cv2.arcLength(largest_contour, True), True)
-    corners = len(approx)
 
-    cx, cy = x + w//2, y + h//2
-    sample_size = 20
-    roi_center = gray[max(0, cy-sample_size):cy+sample_size, max(0, cx-sample_size):cx+sample_size]
-    texture_score = cv2.Laplacian(roi_center, cv2.CV_64F).var() if roi_center.size > 0 else 0
+@app.route("/predict", methods=["POST"])
+def predict():
+    try:
+        image_bytes = None
 
-  
-    if corners > 6 and solidity < 0.6:
-        item_guess = "Keys or Keychain"
-        reason = "highly irregular shape with empty gaps"
+        if "image" in request.files:
+            image_bytes = request.files["image"].read()
+        elif "file" in request.files:
+            image_bytes = request.files["file"].read()
+        else:
+            payload = request.get_json(silent=True) or {}
+            if "image" in payload and isinstance(payload["image"], str):
+                b64_str = payload["image"]
+                if "," in b64_str:
+                    b64_str = b64_str.split(",", 1)[1]
+                image_bytes = base64.b64decode(b64_str)
 
-    
-    elif corners in [4, 5] and 0.4 <= aspect_ratio <= 0.8:
-        item_guess = "Smartphone"
-        reason = "tall rectangular shape"
+        if not image_bytes:
+            return jsonify({"success": False, "error": "No image provided"}), 400
 
-   
-    elif corners in [4, 5] and 1.3 <= aspect_ratio <= 1.8 and texture_score < 150:
-        item_guess = "ID Card or Driver's License"
-        reason = "flat card proportions with a smooth surface"
+        np_arr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return jsonify({"success": False, "error": "Invalid image data"}), 400
 
-   
-    elif corners in [4, 5] and 0.8 <= aspect_ratio <= 1.4 and texture_score >= 150:
-        item_guess = "Wallet"
-        reason = "rectangular with a textured surface"
+        results = model(img, conf=0.25)
+        result = results[0]
+        names = result.names
 
-   
-    elif aspect_ratio > 1.4:
-        item_guess = "Book or Notebook"
-        reason = "wide and thick shape"
-        
-    else:
-        item_guess = "Bag or Unknown Object"
-        reason = "complex shape"
+        predictions = []
+        if result.boxes is not None:
+            for box in result.boxes:
+                cls_id = int(box.cls[0])
+                label = names.get(cls_id, str(cls_id)) if isinstance(names, dict) else names[cls_id]
+                confidence = round(float(box.conf[0]), 4)
+                bbox = [round(float(coord), 2) for coord in box.xyxy[0].tolist()]
+                predictions.append({
+                    "label": label,
+                    "class": label,
+                    "confidence": confidence,
+                    "bbox": bbox,
+                })
 
-   
-    description = f"{item_guess} (Detected: {reason})"
-    
-  
-    cv2.putText(output_img, item_guess, (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        if predictions:
+            summary = ", ".join(
+                f"{p['label']} ({p['confidence'] * 100:.1f}%)" for p in predictions
+            )
+            description = f"Detected: {summary}"
+        else:
+            description = "No recognizable items detected."
 
-    
-    cv2.imwrite(output_path, output_img)
-    print(description)
+        annotated_img = result.plot()
+        ok, buffer = cv2.imencode(".jpg", annotated_img)
+        if not ok:
+            return jsonify({"success": False, "error": "Failed to encode output image"}), 500
+
+        img_base64 = base64.b64encode(buffer).decode("utf-8")
+
+        return jsonify({
+            "success": True,
+            "image": f"data:image/jpeg;base64,{img_base64}",
+            "predictions": predictions,
+            "description": description,
+        })
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
 
 if __name__ == "__main__":
-    input_file = sys.argv[1]
-    output_file = sys.argv[2]
-    analyze_image(input_file, output_file)
+    app.run(host="0.0.0.0", port=5001, debug=False)

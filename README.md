@@ -126,6 +126,59 @@ Open your browser and navigate to **`http://localhost:5500`**.
 
 ---
 
+## 🚀 Final Project Upgrade: YOLOv8 Object Detection
+
+For the final project, the classical OpenCV contour/heuristic pipeline in `backend/python_cv/image_processor.py` was replaced with a **custom-trained YOLOv8n** object detection model served via a Flask + CORS microservice (`http://localhost:5001/predict`), using the trained weights at `backend/python_cv/best.pt`. The Node.js backend (`backend/controllers/itemController.js`) now sends uploaded images to the Flask service, saves the annotated bounding-box image, and appends the detected class labels and confidence scores to the item description.
+
+### Dataset
+* **Source:** [`wallet-keys-glasses-detection` v1](https://universe.roboflow.com/) (Roboflow Universe)
+* **Total Images:** 3,435 (**2,830** train / **404** valid / **201** test)
+* **Classes (4):** `bag`, `cell-phone`, `glasses`, `wallet`
+
+### Training
+* **Script:** `train.py` (base weights: `yolov8n.pt`)
+* **Hyperparameters:** 50 epochs, `640×640` image size (`imgsz=640`), batch size `16`, early stopping `patience=10`
+* **Hardware:** Google Colab **L4 GPU** (`device=0`)
+* **Training Curves:** [`backend/python_cv/results.svg`](backend/python_cv/results.svg)
+
+### Evaluation Metrics (`best.pt` via `model.val()`)
+
+| Metric | Value |
+| :--- | :---: |
+| **Precision** | 0.9296 |
+| **Recall** | 0.8043 |
+| **mAP50** | 0.8573 |
+| **mAP50-95** | 0.7513 |
+
+### Bug Fix
+* **Fixed `GET /api/claims/mine` returning `404` (now `200 OK`):** Added `getMyClaims` to `backend/controllers/claimController.js` (joining `claims` with `items` on `c.item_id = i.id` for `WHERE c.claimant_id = ?`) and registered `router.get('/mine', auth, getMyClaims)` in `backend/routes/claimRoutes.js`.
+
+### Running Locally
+
+Start each service in its own terminal (with MySQL running in XAMPP):
+
+1. **Flask YOLOv8 Microservice (`:5001`)**
+   ```bash
+   cd backend/python_cv
+   python image_processor.py
+   ```
+   *(Loads `best.pt` and serves `POST http://localhost:5001/predict` and `GET http://localhost:5001/health`.)*
+
+2. **Node.js / Express Backend (`:5000`)**
+   ```bash
+   cd backend
+   npm install
+   npm run dev
+   ```
+
+3. **Frontend (`:5500`)**
+   ```bash
+   npx serve frontend -l 5500
+   ```
+   Open `http://localhost:5500` in your browser.
+
+---
+
 ## 📄 License
 
 Developed for **CSC 126 (Computer Vision)** at Caraga State University.
